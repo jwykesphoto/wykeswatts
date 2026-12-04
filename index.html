@@ -431,7 +431,7 @@ const WORKOUTS={
   },
 };
 
-// ─── Base Plan — 12-week: Mon=Z2 | Tue=Strength | Wed=Tempo | Thu=Strength | Fri=Sweet Spot ──
+// ─── Base Plan — 12-week: Mon=Sweet Spot | Tue=Strength | Wed=Tempo | Thu=Strength | Fri=Z2 ──
 // Recovery weeks (4 & 8): all cycling → RECOVERY spin
 // Week 12: FTP test Wed, taper around it
 
@@ -449,11 +449,11 @@ const buildPlan=(overrides={})=>{
 
     // Days: 0=Mon 1=Tue 2=Wed 3=Thu 4=Fri 5=Sat 6=Sun
     const week=[
-      isRecovery ? "RECOVERY" : Z2_60_IDS[z60i%4],               // Mon: Z2 60
+      isRecovery ? "RECOVERY" : ssId,                             // Mon: Sweet Spot (hardest, freshest)
       isTestWeek ? "Z2_STEADY_60" : strSession.id,                // Tue: Strength (easy Z2 in test week)
       isTestWeek ? "FTP_TEST" : (isRecovery ? "RECOVERY" : tempoId), // Wed: Tempo (FTP test wk 12, recovery spin in recovery wk)
       isTestWeek ? "RECOVERY" : (isRecovery ? "RECOVERY" : strSession.id), // Thu: Strength
-      isTestWeek ? "RECOVERY" : (isRecovery ? "RECOVERY" : ssId), // Fri: Sweet Spot
+      isTestWeek ? "RECOVERY" : (isRecovery ? "RECOVERY" : Z2_60_IDS[z60i%4]), // Fri: Z2 (easy, after Thu strength)
       "FREE",                                                      // Sat: Free outdoor ride
       "REST",                                                      // Sun: Rest
     ];
