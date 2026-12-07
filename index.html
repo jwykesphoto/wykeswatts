@@ -562,7 +562,8 @@ function downloadZWO(wId,ftp,wName,weekNum,planDayIdx,workoutOverride){
 }
 function shortenWorkout(w,pct){
   if(!pct||pct>=1) return w;
-  const scaled=w.intervals.map(iv=>({...iv,dur:Math.max(1,Math.round(iv.dur*pct))}));
+  // Only scale intervals ≥2 min; leave short bursts/transitions at their original duration
+  const scaled=w.intervals.map(iv=>({...iv,dur:iv.dur<2?iv.dur:Math.max(1,Math.round(iv.dur*pct))}));
   const dur=scaled.reduce((s,iv)=>s+iv.dur,0);
   const tss=Math.round(w.tss*pct);
   return {...w,intervals:scaled,duration:dur,tss,tssDeficit:w.tss-tss};
