@@ -137,8 +137,10 @@ function getTodayIndex(){
   const now=new Date();
   const utcNow=Date.UTC(now.getFullYear(),now.getMonth(),now.getDate());
   const diff=Math.round((utcNow-PLAN_START.getTime())/86400000);
-  return Math.max(0,Math.min(83,diff));
+  return Math.max(0,Math.min(400,diff)); // clamped to the real plan length once the plan is built
 }
+// Calendar day index (days since PLAN_START) for a given date — used for seeding known breaks
+function dayIdxOf(y,m,d){return Math.round((Date.UTC(y,m-1,d)-PLAN_START.getTime())/86400000);}
 
 // ─── Zone 2 Variants ──────────────────────────────────────────────────────────
 const Z2_VARIANTS={
@@ -435,8 +437,19 @@ const WORKOUTS={
 // Recovery weeks (4 & 8): all cycling → RECOVERY spin
 // Week 12: FTP test Wed, taper around it
 
-const buildPlan=(overrides={})=>{
-  const plan=[];
+// ── Breaks (away periods) ────────────────────────────────────────────────────
+// Days marked HOLIDAY or SICK (stored as overrides keyed by calendar day index) are "away" days.
+//  • Away run of 1–3 days: sessions are simply skipped; the plan carries on by the calendar.
+//  • Away run of 4+ days: the plan PAUSES. On return it restarts at the beginning of the week that
+//    was interrupted, so the weekly rhythm (Mon SS, Tue/Thu strength, …) stays aligned to the calendar.
+//      – 4–10 days: resumes on the first Monday on/after the return day (days before that are free rides).
+//      – 11+ days:  easy re-entry first — resumes on the first Monday on/after (return day + 6).
+// The plan array stays indexed by calendar day, so dates, overrides and navigation keep working.
+const AWAY_IDS=["HOLIDAY","SICK"];
+const AWAY_PAUSE_MIN=4, AWAY_REENTRY_MIN=11;
+
+const buildPlanInfo=(overrides={})=>{
+  const base=[]; // the 12-week base plan, before breaks and day overrides
   let z60i=0;
 
   for(let wk=0;wk<12;wk++){
@@ -461,13 +474,65 @@ const buildPlan=(overrides={})=>{
     // Increment Z2 rotation counter on active weeks
     if(!isRecovery&&!isTestWeek){ z60i++; }
 
-    for(let d=0;d<7;d++){
-      const idx=wk*7+d;
-      const ov=overrides[idx];
-      plan.push({workoutId:ov||week[d], weekNum, dayOfWeek:d});
-    }
+    for(let d=0;d<7;d++) base.push({workoutId:week[d], weekNum, dayOfWeek:d});
   }
-  return plan;
+
+  // ── Lay the base plan onto the calendar, pausing it across breaks ──
+  const BASE_LEN=base.length;
+  const isAway=(i)=>AWAY_IDS.includes(overrides[i]);
+  const runLenFrom=(i)=>{let n=0;while(isAway(i+n))n++;return n;};
+  const plan=[],breaks=[];
+  let p=0,mode="plan",resumeP=0,runStart=0,runLen=0,reentry=false,resumeAt=0;
+  for(let i=0;i<BASE_LEN+400;i++){
+    if(mode==="plan"&&p>=BASE_LEN)break;
+    const ov=overrides[i];
+    if(isAway(i)){
+      if(mode!=="away"){
+        const n=runLenFrom(i);
+        if(n>=AWAY_PAUSE_MIN){
+          if(mode==="plan"){resumeP=Math.floor(p/7)*7;runStart=i;runLen=n;} // restart the interrupted week
+          else{const prev=breaks.pop();runStart=prev.start;runLen=prev.days+n;} // new break before the plan resumed: merge
+          mode="away";reentry=runLen>=AWAY_REENTRY_MIN;
+        }else if(mode==="plan"){
+          // short absence: skip the sessions, plan carries on by the calendar
+          plan.push({workoutId:ov,weekNum:base[p].weekNum,dayOfWeek:i%7});p++;continue;
+        }else{
+          plan.push({workoutId:ov,weekNum:Math.floor(resumeP/7)+1,dayOfWeek:i%7,paused:true,gap:true});continue;
+        }
+      }
+      plan.push({workoutId:ov,weekNum:Math.floor(resumeP/7)+1,dayOfWeek:i%7,paused:true});
+      continue;
+    }
+    if(mode==="away"){ // first day back
+      const earliest=i+(reentry?6:0);
+      resumeAt=earliest+((7-earliest%7)%7); // next Monday on/after (idx%7===0 is Monday)
+      breaks.push({start:runStart,end:i-1,days:runLen,returnIdx:i,resumeIdx:resumeAt,resumeWeek:Math.floor(resumeP/7)+1,reentry});
+      mode="gap";
+    }
+    if(mode==="gap"){
+      if(i<resumeAt){
+        const dow=i%7;
+        const gid=reentry?(dow===0||dow===2||dow===4?"RECOVERY":dow===5?"FREE":"REST"):(dow===6?"REST":"FREE");
+        plan.push({workoutId:ov||gid,weekNum:Math.floor(resumeP/7)+1,dayOfWeek:dow,paused:true,gap:true});
+        continue;
+      }
+      mode="plan";p=resumeP;
+    }
+    plan.push({workoutId:ov||base[p].workoutId,weekNum:base[p].weekNum,dayOfWeek:i%7});p++;
+  }
+  return {plan,breaks};
+};
+const buildPlan=(overrides={})=>buildPlanInfo(overrides).plan;
+// Away ranges are stored as date strings so they stay correct whatever the plan start is.
+const DEFAULT_AWAY=[{start:"2026-12-23",end:"2027-01-11"}]; // Christmas, Berlin, skiing
+const dateKeyToIdx=(k)=>{const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(k||"");return m?dayIdxOf(+m[1],+m[2],+m[3]):NaN;};
+const idxToDateKey=(i)=>{const d=getPlanDate(i);return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");};
+const awayRangesToOverrides=(ranges)=>{
+  const o={};
+  (ranges||[]).forEach(r=>{const a=dateKeyToIdx(r.start),b=dateKeyToIdx(r.end);
+    if(isNaN(a)||isNaN(b))return;
+    for(let i=Math.max(0,Math.min(a,b));i<=Math.min(400,Math.max(a,b));i++)o[i]="HOLIDAY";});
+  return o;
 };
 
 // ─── Readiness adjustment ─────────────────────────────────────────────────────
@@ -564,7 +629,7 @@ function shortenWorkout(w,pct){
   if(!pct||pct>=1) return w;
   // Only scale intervals ≥2 min; leave short bursts/transitions at their original duration
   const scaled=w.intervals.map(iv=>({...iv,dur:iv.dur<2?iv.dur:Math.max(1,Math.round(iv.dur*pct))}));
-  const dur=scaled.reduce((s,iv)=>s+iv.dur,0);
+  const dur=Math.round(scaled.reduce((s,iv)=>s+iv.dur,0));
   const tss=Math.round(w.tss*pct);
   return {...w,intervals:scaled,duration:dur,tss,tssDeficit:w.tss-tss};
 }
@@ -717,8 +782,7 @@ function YesterdayAnalysis({data,plannedId,ftp,loading}){
 }
 
 // ─── Progress Tab ─────────────────────────────────────────────────────────────
-function ProgressTab({ftp,stravaData,todayIdx}){
-  const weekNum=Math.floor(todayIdx/7)+1;
+function ProgressTab({ftp,stravaData,todayIdx,weekNum}){
   const C={
     card:{background:"var(--bg-card)",border:"1px solid var(--border)",borderRadius:12,padding:20,marginBottom:16,boxShadow:"var(--shadow)"},
     h3:{fontSize:17,fontWeight:700,margin:"0 0 14px",color:"var(--text-primary)"},
@@ -1325,7 +1389,7 @@ function App(){
     setPinUnlocked(true);
   };
 
-  const todayIdx=getTodayIndex();
+  const rawToday=getTodayIndex();
 
   const [ftp,setFtp]=useState(()=>loadState("ww_ftp",ATHLETE.ftp));
   const [readiness,setReadiness]=useState(()=>loadState("ww_readiness",75));
@@ -1344,8 +1408,12 @@ function App(){
     return saved===new Date().toDateString();
   });
   const [tab,setTab]=useState("checkin");
-  const [currentDay,setCurrentDay]=useState(todayIdx); // starts on today
+  const [currentDayRaw,setCurrentDay]=useState(rawToday); // starts on today
   const [overrides,setOverrides]=useState(()=>loadState("ww_overrides",{}));
+  // Away periods: date ranges (YYYY-MM-DD, inclusive). They pause the plan and recalibrate it on return.
+  const [awayRanges,setAwayRanges]=useState(()=>{const v=loadState("ww_away",DEFAULT_AWAY);return Array.isArray(v)?v:DEFAULT_AWAY;});
+  const [awayFrom,setAwayFrom]=useState("");
+  const [awayTo,setAwayTo]=useState("");
   const [blockMode,setBlockMode]=useState(null);
   const [blockStart,setBlockStart]=useState(null);
   const [shortenPct,setShortenPct]=useState(null);
@@ -1363,7 +1431,7 @@ function App(){
   useEffect(()=>saveState("ww_legs",legsScore),[legsScore]);
 
   // Reset shorten when navigating days
-  useEffect(()=>{setShortenPct(null);setStrShortenPct(null);},[currentDay]);
+  useEffect(()=>{setShortenPct(null);setStrShortenPct(null);},[currentDayRaw]);
 
   // Auto-fetch yesterday on load
   useEffect(()=>{
@@ -1466,7 +1534,12 @@ function App(){
     setCheckinDone(true);setTab("today");
   };
 
-  const plan=useMemo(()=>buildPlan(overrides),[overrides]);
+  // Away ranges become HOLIDAY days underneath any per-day overrides the user has set
+  const effOverrides=useMemo(()=>({...awayRangesToOverrides(awayRanges),...overrides}),[awayRanges,overrides]);
+  const planInfo=useMemo(()=>buildPlanInfo(effOverrides),[effOverrides]);
+  const plan=planInfo.plan;
+  const todayIdx=Math.min(rawToday,plan.length-1);
+  const currentDay=Math.min(currentDayRaw,plan.length-1);
   const entry=plan[currentDay]||{workoutId:"REST"};
   const isBlockedDay=entry.workoutId==="HOLIDAY"||entry.workoutId==="SICK"||entry.workoutId==="FREE";
   const tsb=stravaData?stravaData.tsb:null;
@@ -1476,7 +1549,7 @@ function App(){
   const baseWorkout=WORKOUTS[adjId]||WORKOUTS.REST;
   const workout=shortenPct?shortenWorkout(baseWorkout,shortenPct):baseWorkout;
   const plannedWorkout=WORKOUTS[entry.workoutId]||WORKOUTS.REST;
-  const weekNum=Math.floor(currentDay/7)+1;
+  const weekNum=(plan[currentDay]||{}).weekNum||Math.floor(currentDay/7)+1;
   // Strength: check planned workout type (adjId never swaps away from strength now)
   const isStrengthDay=WORKOUTS[adjId]&&WORKOUTS[adjId].type==="STRENGTH";
   const strSession=isStrengthDay?getStrengthSession(weekNum):null;
@@ -1502,7 +1575,7 @@ function App(){
   const handleDrop=(toIdx)=>{
     if(dragFrom===null||dragFrom===toIdx)return;
     if(Math.floor(dragFrom/7)!==Math.floor(toIdx/7))return; // same week check
-    const planSnap=buildPlan(overrides); // read base plan
+    const planSnap=buildPlan(effOverrides); // read base plan
     const fromId=planSnap[dragFrom]?.workoutId||"REST";
     const toId=planSnap[toIdx]?.workoutId||"REST";
     setOverrides(prev=>{
@@ -1712,7 +1785,7 @@ function App(){
             <div style={S.card12}>
               <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
                 <div>
-                  <div style={{fontSize:13,color:"var(--text-muted)"}}>{fmtDate(getPlanDate(currentDay))} · Week {weekNum}</div>
+                  <div style={{fontSize:13,color:"var(--text-muted)"}}>{fmtDate(getPlanDate(currentDay))} · {(plan[currentDay]||{}).paused?(plan[currentDay].gap?`Easing back in · Week ${weekNum} next`:`Away · plan paused at Week ${weekNum}`):`Week ${weekNum}`}</div>
                   <div style={{fontSize:15,fontWeight:700,marginTop:2,color:"var(--text-primary)"}}>
                     Off-season base block
                   </div>
@@ -1720,13 +1793,13 @@ function App(){
                 <div style={{display:"flex",gap:6,flexWrap:"wrap",justifyContent:"flex-end"}}>
                   {currentDay!==todayIdx&&<button style={S.btn("#16a34a","#f0fdf4")} onClick={()=>setCurrentDay(todayIdx)}>Today</button>}
                   <button style={S.btn()} onClick={()=>setCurrentDay(Math.max(0,currentDay-1))}>←</button>
-                  <button style={S.btn()} onClick={()=>setCurrentDay(Math.min(83,currentDay+1))}>→</button>
+                  <button style={S.btn()} onClick={()=>setCurrentDay(Math.min(plan.length-1,currentDay+1))}>→</button>
                 </div>
               </div>
-              <input type="range" min={0} max={83} value={currentDay} onChange={e=>setCurrentDay(Number(e.target.value))} style={{accentColor:"#0f172a"}}/>
+              <input type="range" min={0} max={plan.length-1} value={currentDay} onChange={e=>setCurrentDay(Number(e.target.value))} style={{accentColor:"#0f172a"}}/>
               <div style={{display:"flex",justifyContent:"space-between",fontSize:11,color:"var(--text-faint)",marginTop:4}}>
                 <span>Wk 1 · {fmtDate(getPlanDate(0))}</span>
-                <span>Wk 12 · {fmtDate(getPlanDate(83))}</span>
+                <span>Wk 12 · {fmtDate(getPlanDate(plan.length-1))}</span>
               </div>
             </div>
 
@@ -1775,6 +1848,12 @@ function App(){
                 <div style={{fontSize:22,fontWeight:800,marginTop:10,color:"var(--text-primary)"}}>Optional outdoor ride 🚵</div>
                 <p style={{...S.b2,marginTop:6}}>No structure — if the weather is good, get outside. Any pace, any route. If not, rest or an easy spin works too.</p>
               </div>
+            ):entry.paused&&entry.gap&&!isBlockedDay&&entry.workoutId==="RECOVERY"?(
+              <div style={{...S.card12,borderColor:"#16a34a40"}}>
+                <Tag type="RECOVERY"/>
+                <div style={{fontSize:22,fontWeight:800,marginTop:10,color:"var(--text-primary)"}}>Easing back in</div>
+                <p style={{...S.b2,marginTop:6}}>Welcome back. After a break, a short easy spin (30–45 min, Zone 1–2, no intervals) is plenty. Week {weekNum} of the plan restarts on {fmtDate(getPlanDate(planInfo.breaks.filter(b=>b.returnIdx<=currentDay&&currentDay<b.resumeIdx).map(b=>b.resumeIdx)[0]||currentDay))}.</p>
+              </div>
             ):entry.workoutId==="HOLIDAY"||entry.workoutId==="SICK"?(
               <div style={{...S.card12,borderColor:entry.workoutId==="HOLIDAY"?"#0ea5e940":"#be185d40"}}>
                 <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
@@ -1783,7 +1862,7 @@ function App(){
                     <div style={{fontSize:22,fontWeight:800,marginTop:10,color:"var(--text-primary)"}}>{entry.workoutId==="HOLIDAY"?"On holiday":"Sick day"}</div>
                     <p style={{...S.b2,marginTop:6}}>{entry.workoutId==="HOLIDAY"?"Enjoy it. The plan will be here when you're back.":"Rest up. The plan resumes once you've recovered."}</p>
                   </div>
-                  <button style={S.btn("#dc2626","#fff1f2")} onClick={()=>clearOverride(currentDay)}>Remove</button>
+                  {overrides[currentDay]?<button style={S.btn("#dc2626","#fff1f2")} onClick={()=>clearOverride(currentDay)}>Remove</button>:<button style={S.btn()} onClick={()=>setTab("plan")}>Edit in Plan</button>}
                 </div>
               </div>
             ):isStrengthDay&&strSession?(
@@ -1840,7 +1919,7 @@ function App(){
                               <button key={p} onClick={()=>setShortenPct(p)}
                                 style={{flex:1,padding:"9px 4px",borderRadius:8,border:shortenPct===p?"2px solid #0f172a":"1px solid var(--border)",background:shortenPct===p?"#0f172a":"var(--bg-input)",color:shortenPct===p?"#f8fafc":"var(--text-secondary)",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit",lineHeight:1.4,transition:"all .15s"}}>
                                 <div>{p===null?"Full":Math.round(p*100)+"%"}</div>
-                                <div style={{fontSize:10,fontWeight:400,opacity:.8}}>{dur} min</div>
+                                <div style={{fontSize:10,fontWeight:400,opacity:.8}}>{Math.round(dur)} min</div>
                               </button>
                             );
                           })}
@@ -1898,6 +1977,35 @@ function App(){
               </div>
             </div>
 
+            {/* Away periods */}
+            <div style={S.card12}>
+              <h3 style={S.h3}>Away periods</h3>
+              <p style={{fontSize:13,color:"var(--text-muted)",marginBottom:12}}>
+                Add dates when you're away. The plan pauses (1–3 days just skips the sessions). When you're back it restarts at the beginning of the week you missed, on a Monday; breaks of 11+ days get an easy re-entry week first.
+              </p>
+              {planInfo.breaks.map((b,i)=>(
+                <div key={i} style={{fontSize:13,color:"var(--text-secondary)",marginBottom:6}}>
+                  Paused {fmtDate(getPlanDate(b.start))} – {fmtDate(getPlanDate(b.end))} · resumes {fmtDate(getPlanDate(b.resumeIdx))} (Week {b.resumeWeek}){b.reentry?" after an easy re-entry week":""}
+                </div>
+              ))}
+              {planInfo.plan.findIndex(e=>e.workoutId==="FTP_TEST")>=0&&(
+                <div style={{fontSize:13,color:"var(--text-secondary)",marginBottom:10}}>FTP test: {fmtDate(getPlanDate(planInfo.plan.findIndex(e=>e.workoutId==="FTP_TEST")))} · plan ends {fmtDate(getPlanDate(plan.length-1))}</div>
+              )}
+              {awayRanges.map((r,i)=>(
+                <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 0",borderTop:"1px solid var(--divider)"}}>
+                  <span style={{fontSize:13}}>✈ {r.start} → {r.end}</span>
+                  <button style={S.btn("#dc2626","#fff1f2")} onClick={()=>{const n=awayRanges.filter((_,j)=>j!==i);setAwayRanges(n);saveState("ww_away",n);}}>Remove</button>
+                </div>
+              ))}
+              <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginTop:10}}>
+                <input type="date" value={awayFrom} onChange={e=>setAwayFrom(e.target.value)} style={{padding:"6px 8px",borderRadius:8,border:"1px solid var(--border)",background:"var(--bg-input)",color:"var(--text-primary)"}}/>
+                <span style={{fontSize:13}}>to</span>
+                <input type="date" value={awayTo} min={awayFrom||undefined} onChange={e=>setAwayTo(e.target.value)} style={{padding:"6px 8px",borderRadius:8,border:"1px solid var(--border)",background:"var(--bg-input)",color:"var(--text-primary)"}}/>
+                <button style={S.btn("#0369a1","#e0f2fe")} disabled={!awayFrom||!awayTo||awayTo<awayFrom} onClick={()=>{const n=[...awayRanges,{start:awayFrom,end:awayTo}];setAwayRanges(n);saveState("ww_away",n);setAwayFrom("");setAwayTo("");}}>Add</button>
+              </div>
+              <div style={{fontSize:11,color:"var(--text-faint)",marginTop:8}}>Saved in this browser only — add the same dates in Chrome and Safari if you use both.</div>
+            </div>
+
             {/* Mark days off */}
             <div style={S.card12}>
               <h3 style={S.h3}>Mark days off</h3>
@@ -1912,19 +2020,25 @@ function App(){
             </div>
 
             {/* Calendar grid */}
-            {Array.from({length:12},(_,wk)=>{
-              const isRec=wk===3||wk===7;
-              const isTest=wk===11;
+            {Array.from({length:Math.ceil(plan.length/7)},(_,wk)=>{
+              const rowDays=plan.slice(wk*7,wk*7+7);
+              const rowWeek=(rowDays.find(e=>!e.paused)||rowDays[0]||{}).weekNum||wk+1;
+              const rowPaused=rowDays.length>0&&rowDays.filter(e=>e.paused).length>=4;
+              const rowAway=rowPaused&&rowDays.filter(e=>!e.gap).length>=rowDays.length/2;
+              const isRec=!rowPaused&&(rowWeek===4||rowWeek===8);
+              const isTest=!rowPaused&&rowWeek===12;
               return(
                 <div key={wk} style={{marginBottom:12}}>
                   <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}>
-                    <span style={{fontSize:13,fontWeight:700,color:"var(--text-secondary)"}}>Week {wk+1}</span>
+                    <span style={{fontSize:13,fontWeight:700,color:"var(--text-secondary)"}}>{rowPaused?(rowAway?"Away":"Easing back in"):`Week ${rowWeek}`}</span>
+                    {rowPaused&&<span style={{fontSize:11,color:"#0369a1",background:"#e0f2fe",padding:"1px 8px",borderRadius:20,border:"1px solid #7dd3fc"}}>{rowAway?"plan paused":`Week ${rowWeek} next`}</span>}
                     {isRec&&<span style={{fontSize:11,color:"#64748b",background:"var(--bg-input)",padding:"1px 8px",borderRadius:20,border:"1px solid var(--border)"}}>recovery</span>}
                     {isTest&&<span style={{fontSize:11,color:"#7c3aed",background:"#faf5ff",padding:"1px 8px",borderRadius:20,border:"1px solid #8b5cf640"}}>FTP test</span>}
                   </div>
                   <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:3}}>
                     {Array.from({length:7},(_,d)=>{
                       const idx=wk*7+d;
+                      if(idx>=plan.length)return <div key={d}/>;
                       const e=plan[idx]||{workoutId:"REST"};
                       const wId=e.workoutId;
                       const isToday=idx===todayIdx;
@@ -1979,7 +2093,7 @@ function App(){
 
         {/* ── PROGRESS TAB ─────────────────────────────────────────────────── */}
         {tab==="progress"&&(
-          <ProgressTab ftp={ftp} stravaData={stravaData} todayIdx={todayIdx}/>
+          <ProgressTab ftp={ftp} stravaData={stravaData} todayIdx={todayIdx} weekNum={(plan[todayIdx]||{}).weekNum||1}/>
         )}
 
         {/* ── ZONES TAB ────────────────────────────────────────────────────── */}

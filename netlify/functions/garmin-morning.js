@@ -3,18 +3,38 @@
 const BASE = "https://personal.connectapi.garmin.com";
 
 async function getToken(apiKey) {
-  const res = await fetch(
-    `${BASE}/personalapitoken-service/personal-api/personal-api-key/token`,
-    { method: "POST", headers: { Authorization: `ApiKey ${apiKey}` } }
-  );
-  if (!res.ok) throw new Error(`Token exchange failed: ${res.status}`);
-  const text = await res.text();
-  try {
-    const data = JSON.parse(text);
-    return data.access_token || data.accessToken || data.token || text.trim();
-  } catch {
-    return text.trim();
+  // Garmin's token service is intermittently flaky (500/504 seen Dec 2026).
+  // Retry transient failures quickly; worst case ~7s, inside Netlify's 10s function limit.
+  const url = `${BASE}/personalapitoken-service/personal-api/personal-api-key/token`;
+  let lastStatus = "unknown";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2000);
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { Authorization: `ApiKey ${apiKey}` },
+        signal: ctrl.signal,
+      });
+      if (res.ok) {
+        const text = await res.text();
+        try {
+          const data = JSON.parse(text);
+          return data.access_token || data.accessToken || data.token || text.trim();
+        } catch {
+          return text.trim();
+        }
+      }
+      lastStatus = res.status;
+      if (res.status < 500) break; // 4xx = a real problem (bad/expired key): retrying won't help
+    } catch (e) {
+      lastStatus = e.name === "AbortError" ? "timeout" : "network error";
+    } finally {
+      clearTimeout(timer);
+    }
+    if (attempt < 3) await new Promise(r => setTimeout(r, 400));
   }
+  throw new Error(`Token exchange failed: ${lastStatus}`);
 }
 
 async function garminGet(token, path) {
@@ -101,14 +121,22 @@ exports.handler = async () => {
     const sleepDurationMin = sleepDurationSec ? Math.round(sleepDurationSec / 60) : null;
 
     // ── BODY BATTERY ──
+    // NOTE: `charged` is points GAINED overnight, not the level — never use it as the level.
+    // Wake-up level = peak of today's timestamped values ([timestamp, level] pairs).
+    const peakLevel = (obj) => {
+      const arr = obj?.bodyBatteryValuesArray ?? deepFind(obj, "bodyBatteryValuesArray");
+      if (!Array.isArray(arr)) return null;
+      const vals = arr.map(p => (Array.isArray(p) ? p[1] : p?.value)).filter(v => typeof v === "number");
+      return vals.length ? Math.max(...vals) : null;
+    };
     let bodyBattery = null;
     if (Array.isArray(batteryData)) {
       const entry = batteryData.find(d => d.calendarDate === today || d.date === today)
                  ?? batteryData.find(d => d.calendarDate === yesterday || d.date === yesterday)
                  ?? batteryData[batteryData.length - 1];
-      bodyBattery = entry?.charged ?? entry?.endLevel ?? entry?.startLevel ?? null;
+      bodyBattery = peakLevel(entry) ?? entry?.endLevel ?? entry?.startLevel ?? null;
     } else if (batteryData && !batteryData._error) {
-      bodyBattery = deepFind(batteryData, "charged") ?? deepFind(batteryData, "endLevel") ?? null;
+      bodyBattery = peakLevel(batteryData) ?? deepFind(batteryData, "endLevel") ?? null;
     }
 
     // ── RESTING HR ──
